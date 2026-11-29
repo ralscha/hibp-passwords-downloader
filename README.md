@@ -70,6 +70,8 @@ Press Ctrl+C to stop cleanly. Every completed range is retained, so the same com
 ./hibp-passwords-downloader -s -r pwnedpasswords.txt
 ```
 
+Allow disk space for both the downloaded ranges and the complete output during a single-file merge. The downloader removes the ranges after it installs the output successfully.
+
 ## Building from source
 
 You need [Go](https://go.dev/), [GoReleaser](https://goreleaser.com/), and [Task](https://taskfile.dev/) installed.

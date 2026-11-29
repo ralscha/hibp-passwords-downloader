@@ -163,6 +163,11 @@ func TestMergeFilesKeepsExistingOutputOnFailure(t *testing.T) {
 	if got := string(contents); got != "existing" {
 		t.Fatalf("existing output changed to %q", got)
 	}
+	// A resumed merge needs the ranges read before the first failure.
+	writeTestFile(t, filepath.Join(downloadDir, "00001.txt"), "BBB:2\r\n")
+	if err := ppd.mergeFiles(context.Background(), 2); err != nil {
+		t.Fatalf("retry merge: %v", err)
+	}
 }
 
 func TestPrepareOutputRejectsDirectoryForSingleFile(t *testing.T) {
@@ -388,5 +393,18 @@ func writeTestFile(t *testing.T, name, contents string) {
 	t.Helper()
 	if err := os.WriteFile(name, []byte(contents), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFailedReplacementKeepsTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "installed.txt")
+	writeTestFile(t, target, "previous")
+	if err := replaceFile(filepath.Join(dir, "missing.txt"), target, true); err == nil {
+		t.Fatal("replacement with a missing source succeeded")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "previous" {
+		t.Fatalf("previous output after failed replacement: %q, %v", got, err)
 	}
 }

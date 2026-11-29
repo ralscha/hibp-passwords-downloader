@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -33,6 +34,7 @@ const (
 )
 
 type Statistics struct {
+	BytesDownloaded            uint64
 	CloudflareRequests         uint64
 	CloudflareHits             uint64
 	CloudflareMisses           uint64
@@ -102,6 +104,8 @@ func main() {
 		},
 	}
 
+	cmd.AddCommand(&cobra.Command{Use: "manifest DIRECTORY", Short: "Print a JSON manifest of existing prefix files", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error { return writeManifest(args[0], cmd.OutOrStdout()) }})
 	cmd.Flags().IntVarP(&ppd.Parallelism, "parallelism", "p", 0, "The number of parallel requests to make to Have I Been Pwned to download the hash ranges. If omitted, defaults to eight times the number of processors on the machine. Maximum 64; values above 64 are capped")
 	cmd.Flags().BoolVarP(&ppd.Overwrite, "overwrite", "o", false, "When set, overwrite any existing files while writing the results. Defaults to false.")
 	cmd.Flags().BoolVarP(&ppd.SingleFile, "single", "s", false, "When set, writes the hash ranges into a single .txt file. Otherwise downloads ranges to individual files into a subfolder. If omitted defaults to individual files.")
@@ -114,6 +118,7 @@ func main() {
 }
 
 func (ppd *PwnedPasswordsDownloader) execute(ctx context.Context) error {
+	started := time.Now()
 	if ppd.Parallelism < 1 {
 		return fmt.Errorf("parallelism must be greater than 0")
 	}
@@ -142,6 +147,7 @@ func (ppd *PwnedPasswordsDownloader) execute(ctx context.Context) error {
 	}
 
 	ppd.printStatistics()
+	fmt.Printf("Downloaded %d response bytes in %s\n", atomic.LoadUint64(&ppd.Statistics.BytesDownloaded), time.Since(started).Round(time.Millisecond))
 	return nil
 }
 
@@ -185,11 +191,19 @@ func (ppd *PwnedPasswordsDownloader) prepareOutput() error {
 			if !stat.IsDir() {
 				return fmt.Errorf("output path %q exists and is not a directory", ppd.OutputFileOrFolder)
 			}
-			files, err := os.ReadDir(ppd.OutputFileOrFolder)
+			dir, err := os.Open(ppd.OutputFileOrFolder)
 			if err != nil {
 				return err
 			}
-			containsFiles := len(files) > 0
+			_, readErr := dir.Readdirnames(1)
+			closeErr := dir.Close()
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				return readErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			containsFiles := readErr == nil
 			if !ppd.Resume && !ppd.Overwrite && containsFiles {
 				return fmt.Errorf("output folder %q already exists and is not empty. Use -o if you want to overwrite it", ppd.OutputFileOrFolder)
 			}
@@ -289,9 +303,6 @@ func (ppd *PwnedPasswordsDownloader) mergeFiles(ctx context.Context, prefixCount
 		if closeErr != nil {
 			return fmt.Errorf("close range %s: %w", hexPrefix, closeErr)
 		}
-		if err := os.Remove(fileName); err != nil {
-			return fmt.Errorf("remove merged range %s: %w", hexPrefix, err)
-		}
 	}
 
 	if err := writer.Flush(); err != nil {
@@ -362,12 +373,14 @@ func (ppd *PwnedPasswordsDownloader) downloadHashes(ctx context.Context, bar *pr
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	var reader io.Reader = resp.Body
+	counter := &byteCounter{Reader: resp.Body}
+	defer func() { atomic.AddUint64(&ppd.Statistics.BytesDownloaded, counter.bytes) }()
+	var reader io.Reader = counter
 	contentEncoding := strings.TrimSpace(resp.Header.Get("Content-Encoding"))
 	switch {
 	case contentEncoding == "", strings.EqualFold(contentEncoding, "identity"):
 	case strings.EqualFold(contentEncoding, "br"):
-		reader = brotli.NewReader(resp.Body)
+		reader = brotli.NewReader(counter)
 	default:
 		return fmt.Errorf("unsupported content encoding %q", contentEncoding)
 	}
@@ -522,13 +535,69 @@ func replaceFile(source, target string, overwrite bool) error {
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		return os.Rename(source, target)
-	}
-
-	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
 	}
 	return os.Rename(source, target)
+}
+
+type byteCounter struct {
+	io.Reader
+	bytes uint64
+}
+
+func (c *byteCounter) Read(p []byte) (int, error) {
+	n, err := c.Reader.Read(p)
+	c.bytes += uint64(n)
+	return n, err
+}
+
+// Contiguous prefix ranges keep a complete million-file manifest compact.
+func writeManifest(dir string, out io.Writer) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	present := make([]bool, maxHashPrefixes)
+	for {
+		entries, err := f.ReadDir(1024)
+		for _, entry := range entries {
+			name := entry.Name()
+			if !entry.Type().IsRegular() || len(name) != 9 || !strings.EqualFold(name[5:], ".txt") {
+				continue
+			}
+			n, err := strconv.ParseUint(name[:5], 16, 20)
+			if err == nil && strings.EqualFold(intToHex(int(n)), name[:5]) {
+				present[n] = true
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+	}
+	ranges := []string{}
+	count := 0
+	for i := 0; i < len(present); i++ {
+		if !present[i] {
+			continue
+		}
+		first := i
+		for i+1 < len(present) && present[i+1] {
+			i++
+		}
+		count += i - first + 1
+		label := intToHex(first)
+		if i != first {
+			label += "-" + intToHex(i)
+		}
+		ranges = append(ranges, label)
+	}
+	return json.NewEncoder(out).Encode(struct {
+		Files        int      `json:"files"`
+		PrefixRanges []string `json:"prefix_ranges"`
+	}{count, ranges})
 }
 
 func intToHex(i int) string {
